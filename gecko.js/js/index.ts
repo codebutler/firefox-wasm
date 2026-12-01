@@ -222,6 +222,8 @@ export interface GeckoOptions {
   wasm: { url: string; compressed?: boolean };
   /** Advanced: override emscripten's file locator (rarely needed; the wasm comes from `wasm.url`). */
   locateFile?: (file: string) => string;
+  /** URL of matching zstd-compressed engine data supplied by the host. */
+  dataUrl?: string;
   print?: (s: string) => void;
   printErr?: (s: string) => void;
   /** Forward mouse/keyboard/wheel from the canvas to the engine (default true). */
@@ -601,7 +603,7 @@ export class Gecko {
       const decoder = new ZSTDDecoder();
       await this.untilClosed(decoder.init());
       this.alive();
-      const dataZst = new Uint8Array(await (await fetch(geckoDataZst, { signal: this.lifetime.signal })).arrayBuffer());
+      const dataZst = new Uint8Array(await (await fetch(this.opts.dataUrl ?? geckoDataZst, { signal: this.lifetime.signal })).arrayBuffer());
       this.alive();
       // emscripten passes the uncompressed package size; decode is synchronous.
       moduleOpts.getPreloadedPackage = (_name: string, size: number): ArrayBuffer => {
