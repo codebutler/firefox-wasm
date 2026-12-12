@@ -648,8 +648,10 @@ static nsIWidget* ResolveImeWidget(mozilla::PresShell** aOutPresShell = nullptr)
       return popups[0]->GetWidget();
     }
   }
-  if (nsIWidget* textWidget = IMEStateManager::GetWidgetForTextInputHandling()) {
-    return textWidget;
+  if (nsPresContext* pc = ps->GetPresContext()) {
+    if (nsIWidget* textWidget = pc->GetTextInputHandlingWidget()) {
+      return textWidget;
+    }
   }
   nsPoint offset;
   return nsContentUtils::GetWidget(ps, &offset);
@@ -712,8 +714,7 @@ static ImeSnapshot QueryImeSnapshot() {
   }
 
   RefPtr<TextEventDispatcher> dispatcher = widget->GetTextEventDispatcher();
-  snap.composing = (dispatcher && dispatcher->IsComposing()) ||
-                   (IMEStateManager::GetTextCompositionFor(widget) != nullptr);
+  snap.composing = dispatcher && dispatcher->IsComposing();
   if (!snap.composing) {
     g_activeCompUtf16Len = 0;
   }
@@ -779,10 +780,13 @@ static ImeSnapshot QueryImeSnapshot() {
 static void ScheduleImeRefresh() {
   if (g_imeRefreshPending) return;
   g_imeRefreshPending = true;
-  NS_DispatchToCurrentThread(NS_NewRunnableFunction("EmbedImeRefresh", []() {
+  if (NS_FAILED(NS_DispatchToCurrentThread(
+          NS_NewRunnableFunction("EmbedImeRefresh", []() {
+            g_imeRefreshPending = false;
+            refresh_ime_state(true);
+          })))) {
     g_imeRefreshPending = false;
-    refresh_ime_state(true);
-  }));
+  }
 }
 
 using mozilla::widget::IMENotification;

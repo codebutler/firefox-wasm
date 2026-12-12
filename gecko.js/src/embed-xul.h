@@ -137,7 +137,8 @@ extern const mozilla::XREAppData* gAppData;
 #include "mozilla/TextEventDispatcher.h"
 #include "mozilla/TextEventDispatcherListener.h"
 #include "mozilla/TextRange.h"
-#include "mozilla/IMEStateManager.h"
+// Avoid mozilla/IMEStateManager.h: it pulls in BrowserParent.h -> IPDL headers
+// (PBrowserBridgeParent.h) that are not on the embedder's include path.
 #include "mozilla/widget/IMEData.h"
 #include "mozilla/BasicEvents.h"
 #include "embed-protocol.h"
