@@ -105,8 +105,10 @@ static bool ApplyDpr(float rawDpr) {
   if (g_docShell) {
     if (PresShell* ps = g_docShell->GetPresShell()) {
       if (nsPresContext* pc = ps->GetPresContext()) {
-        if (pc->DeviceContext()->CheckDPIChange()) {
-          pc->UIResolutionChangedSync();
+        if (nsDeviceContext* dc = pc->DeviceContext()) {
+          if (dc->CheckDPIChange()) {
+            pc->UIResolutionChangedSync();
+          }
         }
       }
     }
@@ -144,7 +146,7 @@ static void RefreshScreen(int physW, int physH, float rawDpr) {
   LayoutDeviceIntRect r(0, 0, physW, physH);
   nsTArray<RefPtr<Screen>> screens;
   screens.AppendElement(MakeRefPtr<Screen>(
-      r, r, 24, 24, 0, DesktopToLayoutDeviceScale(1.0),
+      r, r, 24, 24, 0, DesktopToLayoutDeviceScale(1.0f),
       CSSToLayoutDeviceScale(dpr), 96.0f * dpr, Screen::IsPseudoDisplay::No,
       Screen::IsHDR::No));
   ScreenManager::Refresh(std::move(screens));
