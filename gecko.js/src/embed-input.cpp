@@ -679,12 +679,20 @@ static void PublishImeStateToHost(const ImeSnapshot& snap, const char* request) 
             typeof Module['geckoOnImeState'] === 'function') {
           try {
             var req = UTF8ToString($7);
-            var payload = {
-              editable : $0 !== 0,
-              editableKind : $0 === 2 ? 'password' : ($0 === 1 ? 'text' : 'none'),
-              composing : $1 !== 0,
-              rect : $2 ? {x : $3, y : $4, width : $5, height : $6} : null
-            };
+            var rect = null;
+            if ($2) {
+              rect = {};
+              rect.x = $3;
+              rect.y = $4;
+              rect.width = $5;
+              rect.height = $6;
+            }
+            var payload = {};
+            payload.editable = $0 !== 0;
+            payload.editableKind =
+                $0 === 2 ? 'password' : ($0 === 1 ? 'text' : 'none');
+            payload.composing = $1 !== 0;
+            payload.rect = rect;
             if (req) payload.request = req;
             Module['geckoOnImeState'](payload);
           } catch (e) {
