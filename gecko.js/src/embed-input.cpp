@@ -599,3 +599,409 @@ bool set_clipboard_text(const char* utf8) {
   return NS_SUCCEEDED(
       clipboard->SetData(trans, nullptr, nsIClipboard::kGlobalClipboard, nullptr));
 }
+
+// ---- Inline IME composition (OP_IME) & caret/candidate rect reporting ----
+
+namespace {
+
+struct ImeSnapshot {
+  int32_t editableKind = gecko_embed::IME_EDITABLE_NONE;
+  bool composing = false;
+  bool caretValid = false;
+  float caretX = 0.0f;
+  float caretY = 0.0f;
+  float caretW = 0.0f;
+  float caretH = 0.0f;
+};
+
+static uint32_t g_activeCompUtf16Len = 0;
+static bool g_hasLastImeSnap = false;
+static ImeSnapshot g_lastImeSnap;
+static bool g_imeRefreshPending = false;
+
+static bool ImeSnapshotsClose(const ImeSnapshot& a, const ImeSnapshot& b) {
+  if (a.editableKind != b.editableKind || a.composing != b.composing ||
+      a.caretValid != b.caretValid) {
+    return false;
+  }
+  if (!a.caretValid) return true;
+  constexpr float kEps = 0.25f;
+  return fabsf(a.caretX - b.caretX) <= kEps &&
+         fabsf(a.caretY - b.caretY) <= kEps &&
+         fabsf(a.caretW - b.caretW) <= kEps &&
+         fabsf(a.caretH - b.caretH) <= kEps;
+}
+
+static nsIWidget* ResolveImeWidget(mozilla::PresShell** aOutPresShell = nullptr) {
+  using namespace mozilla;
+  if (aOutPresShell) *aOutPresShell = nullptr;
+  if (!g_docShell) return nullptr;
+  PresShell* ps = g_docShell->GetPresShell();
+  if (aOutPresShell) *aOutPresShell = ps;
+  if (!ps) return nullptr;
+
+  if (nsXULPopupManager* manager = nsXULPopupManager::GetInstance()) {
+    nsTArray<nsMenuPopupFrame*> popups;
+    manager->GetVisiblePopups(popups);
+    if (!popups.IsEmpty() && popups[0] && popups[0]->GetWidget()) {
+      if (aOutPresShell) *aOutPresShell = popups[0]->PresShell();
+      return popups[0]->GetWidget();
+    }
+  }
+  if (nsIWidget* textWidget = IMEStateManager::GetWidgetForTextInputHandling()) {
+    return textWidget;
+  }
+  nsPoint offset;
+  return nsContentUtils::GetWidget(ps, &offset);
+}
+
+static void PublishImeStateToHost(const ImeSnapshot& snap, const char* request) {
+  if (g_cmd) {
+    g_cmd->imeEditable = snap.editableKind;
+    g_cmd->imeComposing = snap.composing ? 1 : 0;
+    g_cmd->caretValid = snap.caretValid ? 1 : 0;
+    g_cmd->caretX = snap.caretX;
+    g_cmd->caretY = snap.caretY;
+    g_cmd->caretW = snap.caretW;
+    g_cmd->caretH = snap.caretH;
+  }
+  const bool hasReq = request && *request;
+  if (!hasReq && g_hasLastImeSnap && ImeSnapshotsClose(snap, g_lastImeSnap)) {
+    return;
+  }
+  g_lastImeSnap = snap;
+  g_hasLastImeSnap = true;
+  MAIN_THREAD_EM_ASM(
+      {
+        if (typeof Module !== 'undefined' &&
+            typeof Module['geckoOnImeState'] === 'function') {
+          try {
+            var req = UTF8ToString($7);
+            var payload = {
+              editable : $0 !== 0,
+              editableKind : $0 === 2 ? 'password' : ($0 === 1 ? 'text' : 'none'),
+              composing : $1 !== 0,
+              rect : $2 ? {x : $3, y : $4, width : $5, height : $6} : null
+            };
+            if (req) payload.request = req;
+            Module['geckoOnImeState'](payload);
+          } catch (e) {
+          }
+        }
+      },
+      (int)snap.editableKind, snap.composing ? 1 : 0, snap.caretValid ? 1 : 0,
+      (double)snap.caretX, (double)snap.caretY, (double)snap.caretW,
+      (double)snap.caretH, hasReq ? request : "");
+}
+
+static ImeSnapshot QueryImeSnapshot() {
+  using namespace mozilla;
+  using namespace mozilla::widget;
+  ImeSnapshot snap;
+  PresShell* ps = nullptr;
+  nsIWidget* widget = ResolveImeWidget(&ps);
+  if (!widget || !ps) return snap;
+
+  InputContext ctx = widget->GetInputContext();
+  if (ctx.mIMEState.mEnabled == IMEEnabled::Enabled) {
+    snap.editableKind = gecko_embed::IME_EDITABLE_TEXT;
+  } else if (ctx.mIMEState.mEnabled == IMEEnabled::Password) {
+    snap.editableKind = gecko_embed::IME_EDITABLE_PASSWORD;
+  } else {
+    snap.editableKind = gecko_embed::IME_EDITABLE_NONE;
+  }
+
+  RefPtr<TextEventDispatcher> dispatcher = widget->GetTextEventDispatcher();
+  snap.composing = (dispatcher && dispatcher->IsComposing()) ||
+                   (IMEStateManager::GetTextCompositionFor(widget) != nullptr);
+  if (!snap.composing) {
+    g_activeCompUtf16Len = 0;
+  }
+
+  if (snap.editableKind == gecko_embed::IME_EDITABLE_NONE && !snap.composing) {
+    return snap;
+  }
+
+  LayoutDeviceIntRect devRect;
+  bool gotRect = false;
+
+  if (snap.composing) {
+    WidgetQueryContentEvent queryText(true, eQueryTextRect, widget);
+    WidgetQueryContentEvent::Options opts;
+    opts.mRelativeToInsertionPoint = true;
+    uint32_t queryLen = g_activeCompUtf16Len > 0 ? g_activeCompUtf16Len : 1;
+    queryText.InitForQueryTextRect(0, queryLen, opts);
+    widget->DispatchEvent(&queryText);
+    if (queryText.Succeeded() && queryText.mReply.isSome()) {
+      devRect = queryText.mReply->mRect;
+      gotRect = true;
+    }
+  }
+
+  if (!gotRect) {
+    WidgetQueryContentEvent queryCaret(true, eQueryCaretRect, widget);
+    WidgetQueryContentEvent::Options opts;
+    opts.mRelativeToInsertionPoint = true;
+    queryCaret.InitForQueryCaretRect(0, opts);
+    widget->DispatchEvent(&queryCaret);
+    if (queryCaret.Succeeded() && queryCaret.mReply.isSome()) {
+      devRect = queryCaret.mReply->mRect;
+      gotRect = true;
+    }
+  }
+
+  if (!gotRect) {
+    WidgetQueryContentEvent queryEditor(true, eQueryEditorRect, widget);
+    widget->DispatchEvent(&queryEditor);
+    if (queryEditor.Succeeded() && queryEditor.mReply.isSome()) {
+      devRect = queryEditor.mReply->mRect;
+      gotRect = true;
+    }
+  }
+
+  if (gotRect) {
+    double devScale = 1.0;
+    if (nsPresContext* pc = ps->GetPresContext()) {
+      int32_t appPerDev = pc->AppUnitsPerDevPixel();
+      if (appPerDev > 0) {
+        devScale = (double)AppUnitsPerCSSPixel() / (double)appPerDev;
+      }
+    }
+    snap.caretValid = true;
+    snap.caretX = (float)((double)devRect.x / devScale);
+    snap.caretY = (float)((double)devRect.y / devScale);
+    snap.caretW = (float)((double)devRect.width / devScale);
+    snap.caretH = (float)((double)devRect.height / devScale);
+  }
+  return snap;
+}
+
+static void ScheduleImeRefresh() {
+  if (g_imeRefreshPending) return;
+  g_imeRefreshPending = true;
+  NS_DispatchToCurrentThread(NS_NewRunnableFunction("EmbedImeRefresh", []() {
+    g_imeRefreshPending = false;
+    refresh_ime_state(true);
+  }));
+}
+
+using mozilla::widget::IMENotification;
+using mozilla::widget::IMENotificationRequest;
+using mozilla::widget::IMENotificationRequests;
+using mozilla::widget::TextEventDispatcher;
+using mozilla::widget::TextEventDispatcherListener;
+
+class EmbedTextEventDispatcherListener final
+    : public TextEventDispatcherListener {
+ public:
+  NS_DECL_ISUPPORTS
+
+  NS_IMETHOD NotifyIME(TextEventDispatcher* aDispatcher,
+                       const IMENotification& aNotification) override {
+    using namespace mozilla;
+    using namespace mozilla::widget;
+    switch (aNotification.mMessage) {
+      case REQUEST_TO_COMMIT_COMPOSITION:
+      case REQUEST_TO_CANCEL_COMPOSITION: {
+        bool isCommit =
+            (aNotification.mMessage == REQUEST_TO_COMMIT_COMPOSITION);
+        if (aDispatcher && aDispatcher->IsComposing()) {
+          nsEventStatus status = nsEventStatus_eIgnore;
+          if (isCommit) {
+            aDispatcher->CommitComposition(status, nullptr);
+          } else {
+            aDispatcher->CommitComposition(status, &EmptyString());
+          }
+          g_activeCompUtf16Len = 0;
+        }
+        ImeSnapshot snap = QueryImeSnapshot();
+        PublishImeStateToHost(snap, isCommit ? "commit" : "cancel");
+        return NS_OK;
+      }
+      case NOTIFY_IME_OF_FOCUS:
+      case NOTIFY_IME_OF_BLUR:
+      case NOTIFY_IME_OF_SELECTION_CHANGE:
+      case NOTIFY_IME_OF_POSITION_CHANGE:
+      case NOTIFY_IME_OF_TEXT_CHANGE:
+      case NOTIFY_IME_OF_COMPOSITION_EVENT_HANDLED:
+        ScheduleImeRefresh();
+        return NS_OK;
+      default:
+        return NS_ERROR_NOT_IMPLEMENTED;
+    }
+  }
+
+  NS_IMETHOD_(IMENotificationRequests) GetIMENotificationRequests() override {
+    return IMENotificationRequests(IMENotificationRequest::TextChange,
+                                   IMENotificationRequest::PositionChange);
+  }
+
+  NS_IMETHOD_(void) OnRemovedFrom(TextEventDispatcher*) override {}
+
+  NS_IMETHOD_(void)
+  WillDispatchKeyboardEvent(TextEventDispatcher*, mozilla::WidgetKeyboardEvent&,
+                            uint32_t, void*) override {}
+
+ private:
+  ~EmbedTextEventDispatcherListener() = default;
+};
+
+NS_IMPL_ISUPPORTS(EmbedTextEventDispatcherListener, TextEventDispatcherListener,
+                  nsISupportsWeakReference)
+
+static EmbedTextEventDispatcherListener* EnsureImeListener() {
+  static EmbedTextEventDispatcherListener* sListener = nullptr;
+  if (!sListener) {
+    sListener = new EmbedTextEventDispatcherListener();
+    NS_ADDREF(sListener);  // process-lifetime singleton (held weakly by dispatcher)
+  }
+  return sListener;
+}
+
+static mozilla::TextRangeType MapClauseType(gecko_embed::ImeClauseType t) {
+  using mozilla::TextRangeType;
+  switch (t) {
+    case gecko_embed::IME_CLAUSE_CARET:
+      return TextRangeType::eCaret;
+    case gecko_embed::IME_CLAUSE_RAW:
+      return TextRangeType::eRawClause;
+    case gecko_embed::IME_CLAUSE_SELECTED_RAW:
+      return TextRangeType::eSelectedRawClause;
+    case gecko_embed::IME_CLAUSE_CONVERTED:
+      return TextRangeType::eConvertedClause;
+    case gecko_embed::IME_CLAUSE_SELECTED_CONVERTED:
+      return TextRangeType::eSelectedClause;
+  }
+  return TextRangeType::eRawClause;
+}
+
+}  // namespace
+
+void attach_ime_listener() {
+  using namespace mozilla::widget;
+  nsIWidget* widget = ResolveImeWidget();
+  if (!widget) return;
+  RefPtr<TextEventDispatcher> dispatcher = widget->GetTextEventDispatcher();
+  if (!dispatcher) return;
+  (void)dispatcher->BeginInputTransaction(EnsureImeListener());
+}
+
+void refresh_ime_state(bool notifyHost) {
+  ImeSnapshot snap = QueryImeSnapshot();
+  if (notifyHost) {
+    PublishImeStateToHost(snap, nullptr);
+  } else if (g_cmd) {
+    g_cmd->imeEditable = snap.editableKind;
+    g_cmd->imeComposing = snap.composing ? 1 : 0;
+    g_cmd->caretValid = snap.caretValid ? 1 : 0;
+    g_cmd->caretX = snap.caretX;
+    g_cmd->caretY = snap.caretY;
+    g_cmd->caretW = snap.caretW;
+    g_cmd->caretH = snap.caretH;
+  }
+}
+
+bool do_ime(int action, const uint8_t* payload, int32_t payloadLen) {
+  using namespace mozilla;
+  using namespace mozilla::widget;
+  if (payloadLen < 0 || payloadLen > gecko_embed::kUrlCapacity) return false;
+
+  gecko_embed::DecodedImePayload dec;
+  if (!gecko_embed::decode_ime_payload(
+          payload, static_cast<size_t>(payloadLen), &dec)) {
+    return false;
+  }
+
+  if (action == gecko_embed::IME_ACTION_QUERY_RECT) {
+    refresh_ime_state(true);
+    return true;
+  }
+
+  nsIWidget* widget = ResolveImeWidget();
+  if (!widget) return false;
+  RefPtr<TextEventDispatcher> dispatcher = widget->GetTextEventDispatcher();
+  if (!dispatcher) return false;
+  nsresult rv = dispatcher->BeginInputTransaction(EnsureImeListener());
+  if (NS_FAILED(rv) && rv != NS_ERROR_ALREADY_INITIALIZED) {
+    return false;
+  }
+
+  nsEventStatus status = nsEventStatus_eIgnore;
+  switch (action) {
+    case gecko_embed::IME_ACTION_START: {
+      if (!dispatcher->IsComposing()) {
+        rv = dispatcher->StartComposition(status);
+        g_activeCompUtf16Len = 0;
+        if (NS_FAILED(rv)) return false;
+      }
+      break;
+    }
+    case gecko_embed::IME_ACTION_UPDATE: {
+      NS_ConvertUTF8toUTF16 text16(
+          reinterpret_cast<const char*>(dec.textUtf8 ? dec.textUtf8 : (const uint8_t*)""),
+          dec.textByteLen);
+      bool hasCaret = false;
+      uint32_t caretOffset = 0;
+      auto normalized = gecko_embed::normalize_ime_clauses(
+          dec.clauses, text16.Length(), dec.hasCaret, dec.caretOffset,
+          &hasCaret, &caretOffset);
+      RefPtr<TextRangeArray> ranges = new TextRangeArray();
+      for (const auto& clause : normalized) {
+        TextRange r;
+        r.mStartOffset = clause.start;
+        r.mEndOffset = clause.end;
+        r.mRangeType = MapClauseType(clause.type);
+        ranges->AppendElement(r);
+      }
+      if (hasCaret) {
+        TextRange caretRange;
+        caretRange.mStartOffset = caretOffset;
+        caretRange.mEndOffset = caretOffset;
+        caretRange.mRangeType = TextRangeType::eCaret;
+        ranges->AppendElement(caretRange);
+      }
+      rv = dispatcher->SetPendingComposition(
+          text16, ranges->IsEmpty() ? nullptr : ranges.get());
+      if (NS_FAILED(rv)) return false;
+      rv = dispatcher->FlushPendingComposition(status);
+      if (NS_FAILED(rv)) return false;
+      g_activeCompUtf16Len = text16.Length();
+      break;
+    }
+    case gecko_embed::IME_ACTION_COMMIT: {
+      NS_ConvertUTF8toUTF16 text16(
+          reinterpret_cast<const char*>(dec.textUtf8 ? dec.textUtf8 : (const uint8_t*)""),
+          dec.textByteLen);
+      if (!dispatcher->IsComposing() && text16.IsEmpty()) {
+        g_activeCompUtf16Len = 0;
+        break;
+      }
+      rv = dispatcher->CommitComposition(status, &text16);
+      g_activeCompUtf16Len = 0;
+      if (NS_FAILED(rv)) return false;
+      break;
+    }
+    case gecko_embed::IME_ACTION_COMMIT_AS_IS: {
+      if (dispatcher->IsComposing()) {
+        rv = dispatcher->CommitComposition(status, nullptr);
+        g_activeCompUtf16Len = 0;
+        if (NS_FAILED(rv)) return false;
+      }
+      break;
+    }
+    case gecko_embed::IME_ACTION_CANCEL: {
+      if (dispatcher->IsComposing()) {
+        rv = dispatcher->CommitComposition(status, &EmptyString());
+        g_activeCompUtf16Len = 0;
+        if (NS_FAILED(rv)) return false;
+      }
+      break;
+    }
+    default:
+      return false;
+  }
+
+  PumpEvents();
+  refresh_ime_state(true);
+  return true;
+}

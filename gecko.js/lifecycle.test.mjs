@@ -5,15 +5,17 @@ import { stripTypeScriptTypes } from 'node:module';
 import vm from 'node:vm';
 
 const runtimeSource = readFileSync(new URL('./runtime-lifecycle.js', import.meta.url), 'utf8');
+const protoSource = stripTypeScriptTypes(readFileSync(new URL('./js/protocol.ts', import.meta.url), 'utf8'));
+const proto = await import(`data:text/javascript;base64,${Buffer.from(protoSource).toString('base64')}`);
 const source = stripTypeScriptTypes(readFileSync(new URL('./js/index.ts', import.meta.url), 'utf8')
-  .replace(/^import .*;$/gm, '').replaceAll('import.meta.url', JSON.stringify(new URL('./dist/gecko.js', import.meta.url).href)).replace('export class Gecko', 'class Gecko').replace('export default Gecko;', '')) + '\nglobalThis.Gecko = Gecko;';
+  .replace(/^import .*;$/gm, '').replace(/^export \{[^}]*\} from .*;$/gm, '').replaceAll('import.meta.url', JSON.stringify(new URL('./dist/gecko.js', import.meta.url).href)).replace('export class Gecko', 'class Gecko').replace('export default Gecko;', '')) + '\nglobalThis.Gecko = Gecko;';
 const never = () => new Promise(() => {});
 function wrapper(factory = never) {
   const revoked = [], warnings = [], frames = new Map();
   let nextFrame = 0;
   const context = vm.createContext({
     console: {...console, warn(...args) {warnings.push(args);}}, Blob, AbortController, DOMException, TextEncoder, TextDecoder,
-    Uint8Array, Int32Array, Atomics, performance, setTimeout, clearTimeout,
+    Uint8Array, Int32Array, DataView, Atomics, performance, setTimeout, clearTimeout, proto,
     URL: class extends URL { static createObjectURL() { return 'blob:engine'; } static revokeObjectURL(url) { revoked.push(url); } },
     requestAnimationFrame(fn) { frames.set(++nextFrame, fn); return nextFrame; },
     cancelAnimationFrame(id) { frames.delete(id); },
