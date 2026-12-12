@@ -40,7 +40,9 @@ trees that a basic embed doesn't need — notably the Firefox front-end (`browse
 | `onLocationChange` | optional; top-level location changes (`nsIWebProgressListener`) |
 | `onContextMenu` | optional; content context-menu payload (engine rolls up XUL first). Unset → XUL menus paint on the canvas |
 | `onPopups` | optional; tight BGRA frames for `<select>` / autocomplete (`nsMenuPopupFrame`). Empty array = closed. Unset → canvas overlay |
+| `onImeState` | optional; called when focused editable state (`none` / `text` / `password`), active IME composition state, or the caret/composition bounding rect (CSS logical px) changes, or when Gecko requests commit/cancel |
 | `onSave` | optional; choose a host destination for native downloads and `save()`. Return a `{ name, write(blob), error(message) }` target or `null` to cancel; honor its abort signal. |
+| `dpr` / `devicePixelRatio` | optional backing device pixel ratio, clamped to `[0.5, 4.0]` (defaults to `1.0` when omitted or `<= 0`) |
 | `locateFile`, `print`, `printErr`, `width`, `height`, `forwardInput` | as named |
 
 ### TCP destinations
@@ -172,6 +174,43 @@ A worker assembles the Blob; large payload encoding does not run on the browser
 main thread. Temporary files and destination authority are released after
 completion, failure or cancellation. This is a buffered download path, not a
 streaming API or download manager. Without `onSave`, saving is cancelled.
+
+### HiDPI / `devicePixelRatio` rendering
+
+`width` and `height` are CSS logical pixels. Supply `dpr` (or `devicePixelRatio`)
+in `GeckoOptions`, pass an optional third argument to `await gecko.resize(w, h, dpr)`,
+or call `await gecko.setDevicePixelRatio(dpr)`. Values are clamped to `[0.5, 4.0]`
+and default to `1.0` when omitted or `<= 0` for backward compatibility.
+
+The engine propagates `dpr` via `layout.css.devPixelsPerPx`, updates
+`window.devicePixelRatio` and screen scale metadata, and sizes its backing
+surface (`RenderDocument` DrawTarget in software mode, WebRender `OffscreenCanvas`
+and popup overlay in GPU mode) to `round(width * dpr) × round(height * dpr)`
+physical device pixels while pointer, wheel, and caret coordinates stay in CSS
+logical pixels.
+
+### Inline IME composition (`OP_IME`) & caret rect reporting
+
+Drive native or host IME composition directly on a `Gecko` instance:
+
+- `await gecko.imeStart()` — dispatch `eCompositionStart` (`IME_ACTION.START = 0`)
+- `await gecko.imeUpdate(text, { clauses?, caret? })` — dispatch `eCompositionChange` (`IME_ACTION.UPDATE = 1`) with optional UTF-16 clause ranges (`'raw' | 'selected-raw' | 'converted' | 'selected-converted' | 'caret'`) and caret offset
+- `await gecko.imeCommit(text?)` — commit with `text` (`eCompositionCommit`, `IME_ACTION.COMMIT = 2`), or commit the current preedit as-is when omitted (`eCompositionCommitAsIs`, `IME_ACTION.COMMIT_AS_IS = 3`)
+- `await gecko.imeCommitAsIs()` — explicitly commit current preedit as-is
+- `await gecko.imeCancel()` — cancel active composition (`IME_ACTION.CANCEL = 4`)
+- `await gecko.queryImeState()` — query current editable state and caret/composition bounding rect (`IME_ACTION.QUERY_RECT = 5`)
+
+Register `onImeState(state)` in `GeckoOptions` to receive updates whenever
+editable focus, composition state, or the caret/composition rect (`{ x, y, width, height }`
+in CSS logical coordinates) changes, including `request: 'commit' | 'cancel'`
+when Gecko requests the host IME to end an active composition. Ordinary `OP_KEY`
+forwarding remains backward-compatible; DOM `compositionstart`/`compositionupdate`/`compositionend`
+events on the canvas forward automatically when `forwardInput !== false`.
+
+Command-buffer opcodes added in `gecko.js/src/embed-protocol.h` and `gecko.js/js/protocol.ts`:
+
+- `OP_IME = 13`: `evType` holds `ImeAction` (`0..5`), `payloadLen` holds the byte length of the little-endian binary payload in `XulCmd.url` (`u32 flags`, `u32 textByteLen`, `u32 clauseCount`, `u32 caretOffset`, UTF-8 bytes padded to 4-byte alignment, then `clauseCount × (u32 start, u32 end, u32 rangeType)` in UTF-16 code units).
+- `OP_RESIZE = 14`: resizes the viewport using logical `(width, height)` and `XulCmd.dpr` (`float32`).
 
 ## Engine modules
 

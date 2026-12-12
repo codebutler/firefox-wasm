@@ -112,6 +112,7 @@ extern const mozilla::XREAppData* gAppData;
 #include "mozilla/PresShell.h"
 #include "nsIFrame.h"
 #include "nsPresContext.h"
+#include "nsDeviceContext.h"
 #include "nsThreadUtils.h"
 #include "mozilla/SpinEventLoopUntil.h"
 #include "nsServiceManagerUtils.h"
@@ -133,7 +134,13 @@ extern const mozilla::XREAppData* gAppData;
 #include "nsIInterfaceRequestorUtils.h"
 #include "mozilla/MouseEvents.h"
 #include "mozilla/TextEvents.h"
+#include "mozilla/TextEventDispatcher.h"
+#include "mozilla/TextEventDispatcherListener.h"
+#include "mozilla/TextRange.h"
+#include "mozilla/IMEStateManager.h"
+#include "mozilla/widget/IMEData.h"
 #include "mozilla/BasicEvents.h"
+#include "embed-protocol.h"
 #include "mozilla/dom/WindowBinding.h"
 #include "mozilla/dom/FunctionBinding.h"
 #include "mozilla/ScrollContainerFrame.h"
@@ -146,16 +153,16 @@ extern const mozilla::XREAppData* gAppData;
 #include "Units.h"
 
 // ---- shared command struct (the JS<->wasm IPC mailbox; mirror of the offsets in
-// gecko.js/src/index.ts). One instance lives at g_cmd; JS polls/sets state. ----
+// gecko.js/js/protocol.ts). One instance lives at g_cmd; JS polls/sets state. ----
 struct XulCmd {
   volatile int32_t state;  // 0 idle, 1 request, 2 processing, 3 done, -1 error, 10 ready
-  int32_t width;
-  int32_t height;
+  int32_t width;           // logical CSS px
+  int32_t height;          // logical CSS px
   uint8_t* result;
   int32_t resultLen;
   char url[65536];
-  int32_t op;       // 0 load, 1 mouse, 2 key, 3 wheel, 4 paint-only
-  int32_t evType;   // mouse: 0 move/1 down/2 up;  key: 0 down/1 up
+  int32_t op;       // see gecko_embed::EmbedOp (0..14)
+  int32_t evType;   // mouse: 0..3; key: 0..1; ime: gecko_embed::ImeAction
   int32_t ex;       // event x (CSS px)
   int32_t ey;       // event y (CSS px)
   int32_t button;   // mouse button (0 left,1 middle,2 right)
@@ -168,6 +175,16 @@ struct XulCmd {
   int32_t deltaY;     // wheel delta y (px)
   char keyValue[64];  // key string ("a", "Enter", "ArrowLeft", ...)
   int32_t cursor;     // OUTPUT: StyleCursorKind under the pointer (host mirrors it)
+  float dpr;          // devicePixelRatio (<= 0 -> 1.0, clamped [0.5, 4.0])
+  int32_t payloadLen; // binary payload byte length in url[] (OP_IME)
+  // OUTPUT: IME editable/composition state and caret/composition rect (CSS px)
+  int32_t imeEditable;   // gecko_embed::ImeEditableKind (0 none, 1 text, 2 password)
+  int32_t imeComposing;  // 0 no, 1 yes
+  int32_t caretValid;    // 0 invalid/none, 1 valid rect
+  float caretX;          // CSS logical px
+  float caretY;          // CSS logical px
+  float caretW;          // CSS logical px
+  float caretH;          // CSS logical px
 };
 
 // ---- shared globals (defined in the file noted; extern everywhere else) ----
@@ -179,15 +196,18 @@ extern bool g_mirror;                  // embed-xul.cpp (env, set in main)
 // ---- cross-file functions ----
 extern "C" int xul_init(const char* greDir);                 // embed-init.cpp
 
-bool xul_load(const char* url, int width, int height);       // embed-browser.cpp
-void EnsureSize(int width, int height);                      // embed-browser.cpp
+bool xul_load(const char* url, int width, int height,
+              float dpr = 1.0f);                             // embed-browser.cpp
+void EnsureSize(int width, int height, float dpr = 1.0f);    // embed-browser.cpp
 bool RunChromeScript(const nsACString& aScript, char** aOutResult = nullptr);
 bool SetEmbedTheme(const char* json);
 bool SaveEmbedURL(const char* json);
 
-uint8_t* xul_paint(int width, int height);                   // embed-paint.cpp
-void gpu_ensure_active(int width, int height);               // embed-paint.cpp
-uint8_t* paint_popup_overlay(int width, int height, int32_t* outLen);
+uint8_t* xul_paint(int width, int height, float dpr,
+                   int32_t* outLen);                         // embed-paint.cpp
+void gpu_ensure_active(int width, int height, float dpr);    // embed-paint.cpp
+uint8_t* paint_popup_overlay(int width, int height, float dpr,
+                             int32_t* outLen);
 void PumpEvents();                                           // embed-paint.cpp
 
 void do_mouse(int evType, int x, int y, int button, int clickCount,
@@ -195,6 +215,9 @@ void do_mouse(int evType, int x, int y, int button, int clickCount,
 void do_wheel(int x, int y, double dx, double dy, int modifiers);
 void do_key(int evType, const char* keyUtf8, int keyCode, int charCode,
             int modifiers);
+bool do_ime(int action, const uint8_t* payload, int32_t payloadLen);
+void refresh_ime_state(bool notifyHost = true);
+void attach_ime_listener();
 bool set_clipboard_text(const char* utf8);
 void xul_rollup();
 void RegisterEmbedChrome();

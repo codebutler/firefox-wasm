@@ -11,6 +11,10 @@
 import { encodePickerReply } from './picker-encoding';
 import { PickerChunkEncoder, preparePickerStream } from './picker-stream';
 import { assembleSave } from './save-assembly';
+import * as proto from './protocol';
+import type { BackingSize, GeckoImeCaretRect, GeckoImeClause, GeckoImeClauseType, GeckoImeEditable, GeckoImeState, GeckoImeUpdateOptions, ImeActionCode, ImeClauseTypeCode } from './protocol';
+export type { BackingSize, GeckoImeCaretRect, GeckoImeClause, GeckoImeClauseType, GeckoImeEditable, GeckoImeState, GeckoImeUpdateOptions, ImeActionCode, ImeClauseTypeCode } from './protocol';
+export { DPR_DEFAULT, DPR_MAX, DPR_MIN, IME_ACTION, IME_CLAUSE_TYPE, OP_IME, OP_RESIZE, clampDpr, computeBackingSize, decodeImePayload, encodeImePayload } from './protocol';
 import createGecko from '../wasm/gecko-engine.mjs';
 import { ZSTDDecoder } from 'zstddec';
 // gecko.data is baked into this bundle, zstd-compressed (decoded at load with
@@ -143,6 +147,10 @@ export interface GeckoOptions {
   onFrame?: () => void;
   width?: number;
   height?: number;
+  /** Backing device pixel ratio (clamped to [0.5, 4.0]; defaults to 1.0 when omitted or <= 0). */
+  dpr?: number;
+  /** Alias for `dpr`. Ignored when `dpr` is explicitly provided. */
+  devicePixelRatio?: number;
   /** Extra engine env vars (e.g. MOZ_LOG, GECKO_WASMJIT, GECKO_STYLO_THREADS). */
   env?: Record<string, string>;
   /** WISP websocket endpoint; Necko fetches http(s):// over it. */
@@ -184,6 +192,11 @@ export interface GeckoOptions {
   onPopups?: (popups: GeckoPopup[]) => void;
   /** Optional: `<a target=_blank>` (and later window.open). Unset → engine tries (and fails) to open another docshell. */
   onNewWindow?: (info: { url: string; features?: string }) => void;
+  /**
+   * Optional: called when focused text-input editable state, IME composition
+   * state, or the caret/composition bounding rect (in CSS logical px) changes.
+   */
+  onImeState?: (state: GeckoImeState) => void;
   /**
    * Optional: nsIPrompt (alert/confirm/prompt). Must return a Promise
    * `{ ok, value?, button? }`. Unset → Alert is a no-op / Confirm returns true.
@@ -228,18 +241,14 @@ export interface GeckoOptions {
   forwardInput?: boolean;
 }
 
-// ---- command struct (mirror embed-xul.cpp XulCmd) -------------------------
-// state@0 w@4 h@8 result(ptr)@12 len@16 url@20[65536], then input fields after url.
-const ST = 0, W = 4, H = 8, RES = 12, LEN = 16, URLOFF = 20;
-const URL_CAPACITY = 65536;
-const OP = URLOFF + URL_CAPACITY,
-  EVTYPE = OP + 4, EX = OP + 8, EY = OP + 12, BTN = OP + 16, BTNS = OP + 20,
-  CLICKS = OP + 24, MODS = OP + 28, KEYCODE = OP + 32, CHARCODE = OP + 36,
-  DX = OP + 40, DY = OP + 44, KEYVAL = OP + 48, CURSOR = KEYVAL + 64;
-
-const OP_LOAD = 0, OP_MOUSE = 1, OP_KEY = 2, OP_WHEEL = 3, OP_PAINT = 4, OP_EVAL = 5;
-const OP_CLIP_SET = 9, OP_ROLLUP = 10, OP_THEME = 11, OP_SAVE = 12;
-const MOD_ALT = 0x1, MOD_CTRL = 0x2, MOD_SHIFT = 0x4, MOD_META = 0x8;
+// ---- command struct (mirror embed-xul.h XulCmd via protocol.ts) -----------
+const {
+  ST, W, H, RES, LEN, URLOFF, URL_CAPACITY, OP, EVTYPE, EX, EY, BTN, BTNS,
+  CLICKS, MODS, KEYCODE, CHARCODE, DX, DY, KEYVAL, CURSOR, DPR, PAYLOAD_LEN,
+  OP_LOAD, OP_MOUSE, OP_KEY, OP_WHEEL, OP_PAINT, OP_EVAL,
+  OP_CLIP_SET, OP_ROLLUP, OP_THEME, OP_SAVE, OP_IME, OP_RESIZE,
+  MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_META, IME_ACTION,
+} = proto;
 
 // Wheel deltas arrive in one of three units (WheelEvent.deltaMode): PIXEL (0),
 // LINE (1) or PAGE (2). The engine protocol only carries CSS pixels (embed-input
@@ -287,7 +296,8 @@ interface Cmd {
   op: number; evType?: number; x?: number; y?: number; button?: number;
   buttons?: number; clickCount?: number; modifiers?: number; keyCode?: number;
   charCode?: number; deltaX?: number; deltaY?: number; key?: string; url?: string;
-  resolve?: (v: number | string | null) => void;
+  payload?: Uint8Array;
+  resolve?: (v: number | string | GeckoImeState | null) => void;
 }
 
 export class Gecko {
@@ -297,6 +307,10 @@ export class Gecko {
   private gpu = false;
   private W: number;
   private H: number;
+  private _dpr: number;
+  private physW: number;
+  private physH: number;
+  private lastImeState: GeckoImeState | null = null;
   private mod: GeckoModule | null = null;
   private cmd = 0;
   private queue: Cmd[] = [];
@@ -412,15 +426,49 @@ export class Gecko {
     try { this.opts.onFrame?.(); } catch { /* embedder callbacks cannot stop presentation */ }
   }
 
+  /** Current clamped device pixel ratio. */
+  get dpr(): number { return this._dpr; }
+  /** Alias for `dpr`. */
+  get devicePixelRatio(): number { return this._dpr; }
+  /** Logical CSS viewport width. */
+  get logicalWidth(): number { return this.W; }
+  /** Logical CSS viewport height. */
+  get logicalHeight(): number { return this.H; }
+  /** Physical device-pixel backing width (`round(logicalWidth * dpr)`). */
+  get physicalWidth(): number { return this.physW; }
+  /** Physical device-pixel backing height (`round(logicalHeight * dpr)`). */
+  get physicalHeight(): number { return this.physH; }
+
+  private emitImeState(state: GeckoImeState): void {
+    if (this.destroyed) return;
+    if (!state.request && proto.imeStatesEqual(this.lastImeState, state)) return;
+    this.lastImeState = state.request
+      ? { editable: state.editable, editableKind: state.editableKind, composing: state.composing, rect: state.rect ? { ...state.rect } : null }
+      : { editable: state.editable, editableKind: state.editableKind, composing: state.composing, rect: state.rect ? { ...state.rect } : null };
+    try { this.opts.onImeState?.(state); } catch { /* embedder callbacks must not tear the engine */ }
+  }
+
   constructor(opts: GeckoOptions) {
     this.firstPaint = new Promise<void>((r) => (this.resolveFirstPaint = r));
     this.opts = opts;
     this.hostPopups = typeof opts.onPopups === 'function';
     this.canvas = opts.canvas;
-    this.W = opts.width ?? this.canvas.width ?? 800;
-    this.H = opts.height ?? this.canvas.height ?? 600;
-    this.canvas.width = this.W;
-    this.canvas.height = this.H;
+    const bs = proto.computeBackingSize(
+      opts.width ?? this.canvas.width ?? 800,
+      opts.height ?? this.canvas.height ?? 600,
+      opts.dpr ?? opts.devicePixelRatio,
+    );
+    this.W = bs.logicalWidth;
+    this.H = bs.logicalHeight;
+    this._dpr = bs.dpr;
+    this.physW = bs.physicalWidth;
+    this.physH = bs.physicalHeight;
+    this.canvas.width = this.physW;
+    this.canvas.height = this.physH;
+    if (this._dpr !== 1 && this.canvas.style) {
+      this.canvas.style.width = this.W + 'px';
+      this.canvas.style.height = this.H + 'px';
+    }
     this.gpu = !!this.opts.env?.GECKO_GPU;
     if (this.gpu) {
       // GPU mode: the engine creates a WebGL2 compositor context on this canvas
@@ -521,6 +569,11 @@ export class Gecko {
         } catch {
           /* embedder bugs must not tear the engine */
         }
+      },
+      // Called from embed-input.cpp when focused editable state, active
+      // composition state, or the caret/composition rect (CSS px) changes.
+      geckoOnImeState: (state: GeckoImeState) => {
+        this.emitImeState(state);
       },
       preRun: [(m: GeckoModule) => {
         // GPU mode resolves its compositor canvas by SELECTOR ("#screen", hardcoded
@@ -797,24 +850,90 @@ export class Gecko {
   }
 
   /**
-   * Resize the rendering surface. The engine reads the new dimensions from the
-   * next command and reflows/recomposites to fit. Software mode resizes the 2D
-   * canvas backing; GPU mode resizes the canvas box (the transferred #screen
-   * drawing buffer is owned by the engine, so only its CSS size is set here) and
-   * the #glout overlay follows. Safe to call repeatedly at runtime.
+   * Resize the rendering surface in CSS logical pixels, optionally updating the
+   * backing device pixel ratio (clamped to [0.5, 4.0]). Software mode resizes
+   * the 2D canvas backing to `round(w * dpr) x round(h * dpr)`; GPU mode sizes
+   * the CSS canvas box to `w x h` while WebRender resizes its OffscreenCanvas
+   * backing to physical pixels. Safe to call repeatedly at runtime.
    */
-  async resize(width: number, height: number): Promise<void> {
-    this.W = Math.max(1, Math.round(width));
-    this.H = Math.max(1, Math.round(height));
+  async resize(width: number, height: number, dpr?: number): Promise<void> {
+    const bs = proto.computeBackingSize(
+      width,
+      height,
+      dpr === undefined ? this._dpr : dpr,
+    );
+    this.W = bs.logicalWidth;
+    this.H = bs.logicalHeight;
+    this._dpr = bs.dpr;
+    this.physW = bs.physicalWidth;
+    this.physH = bs.physicalHeight;
     if (this.gpu) {
       this.syncGpuSize();
     } else {
-      this.canvas.width = this.W;
-      this.canvas.height = this.H;
+      this.canvas.width = this.physW;
+      this.canvas.height = this.physH;
+      if (this._dpr !== 1 && this.canvas.style) {
+        this.canvas.style.width = this.W + 'px';
+        this.canvas.style.height = this.H + 'px';
+      }
       this.blitImg = null;
       this.blitDst32 = null;
     }
-    await this.run({ op: OP_PAINT });
+    await this.run({ op: OP_RESIZE });
+  }
+
+  /** Update the backing device pixel ratio while preserving logical CSS size. */
+  async setDevicePixelRatio(dpr: number): Promise<void> {
+    await this.resize(this.W, this.H, dpr);
+  }
+
+  /** Start an inline IME composition (`eCompositionStart`). */
+  async imeStart(): Promise<void> {
+    await this.run({ op: OP_IME, evType: IME_ACTION.START });
+  }
+
+  /**
+   * Update the inline IME preedit string (`eCompositionChange`) with optional
+   * underline/selection clause ranges and caret offset (UTF-16 code units).
+   * Starts a composition automatically if one is not already active.
+   */
+  async imeUpdate(text: string, options?: GeckoImeUpdateOptions): Promise<void> {
+    const payload = proto.encodeImePayload({
+      text,
+      clauses: options?.clauses,
+      caret: options?.caret,
+    });
+    await this.run({ op: OP_IME, evType: IME_ACTION.UPDATE, payload });
+  }
+
+  /**
+   * Commit inline IME composition. When `text` is provided, commits that string
+   * (`eCompositionCommit`); when omitted, commits the current preedit as-is
+   * (`eCompositionCommitAsIs`).
+   */
+  async imeCommit(text?: string): Promise<void> {
+    if (text === undefined) {
+      await this.imeCommitAsIs();
+      return;
+    }
+    const payload = proto.encodeImePayload({ text });
+    await this.run({ op: OP_IME, evType: IME_ACTION.COMMIT, payload });
+  }
+
+  /** Commit the current inline IME preedit string as-is (`eCompositionCommitAsIs`). */
+  async imeCommitAsIs(): Promise<void> {
+    await this.run({ op: OP_IME, evType: IME_ACTION.COMMIT_AS_IS });
+  }
+
+  /** Cancel an active inline IME composition (`eCompositionEnd` / empty commit). */
+  async imeCancel(): Promise<void> {
+    await this.run({ op: OP_IME, evType: IME_ACTION.CANCEL });
+  }
+
+  /** Query the current focused editable state and caret/composition rect (CSS px). */
+  async queryImeState(): Promise<GeckoImeState | null> {
+    const res = await this.run({ op: OP_IME, evType: IME_ACTION.QUERY_RECT });
+    return res && typeof res === 'object' ? res : null;
   }
 
   /** Base URL of the images a theme supplies in `assets`. `contentCss` names
@@ -911,6 +1030,7 @@ export class Gecko {
     this.popupCtx = this.ctx = null;
     this.popupImg = this.blitImg = null;
     this.popupDst32 = this.blitDst32 = null;
+    this.lastImeState = null;
     if (this.gpuWrap) {
       this.gpuWrap.replaceWith(this.canvas);
       this.gpuWrap = null;
@@ -955,7 +1075,7 @@ export class Gecko {
 
   // ---- command protocol --------------------------------------------------
 
-  private run(item: Cmd): Promise<number | string | null> {
+  private run(item: Cmd): Promise<number | string | GeckoImeState | null> {
     if (this.destroyed || !this.mod) return Promise.resolve(null);
     return new Promise((resolve) => {
       item.resolve = resolve;
@@ -986,7 +1106,7 @@ export class Gecko {
     this.running = false;
   }
 
-  private async runCmd(item: Cmd): Promise<number | string | null> {
+  private async runCmd(item: Cmd): Promise<number | string | GeckoImeState | null> {
     const m = this.mod!;
     const i32 = () => m.HEAP32, u8 = () => m.HEAPU8;
     const set = (off: number, v: number) => { i32()[(this.cmd + off) >> 2] = v | 0; };
@@ -997,6 +1117,7 @@ export class Gecko {
         { sw: vw, sh: vh };
     } catch { /* no window */ }
     set(W, this.W); set(H, this.H);
+    proto.writeCmdFloat32(u8(), this.cmd, DPR, this._dpr);
     set(OP, item.op);
     set(EVTYPE, item.evType || 0);
     set(EX, item.x || 0); set(EY, item.y || 0);
@@ -1007,10 +1128,16 @@ export class Gecko {
     set(KEYCODE, item.keyCode || 0);
     set(CHARCODE, item.charCode || 0);
     set(DX, item.deltaX || 0); set(DY, item.deltaY || 0);
+    set(PAYLOAD_LEN, 0);
     if (item.op === OP_LOAD || item.op === OP_EVAL || item.op === OP_CLIP_SET || item.op === OP_THEME || item.op === OP_SAVE) {
       const bytes = this.enc.encode(item.url || '');
       if (bytes.length >= URL_CAPACITY) return null;
       u8().set(bytes, this.cmd + URLOFF); u8()[this.cmd + URLOFF + bytes.length] = 0;
+    }
+    if (item.op === OP_IME && item.payload && item.payload.byteLength > 0) {
+      if (item.payload.byteLength > URL_CAPACITY) return null;
+      u8().set(item.payload, this.cmd + URLOFF);
+      set(PAYLOAD_LEN, item.payload.byteLength);
     }
     if (item.op === OP_KEY) {
       const kb = this.enc.encode(item.key || '');
@@ -1037,10 +1164,19 @@ export class Gecko {
         : '';
     }
     if (item.op === OP_THEME || item.op === OP_SAVE) return 0;
+    if (item.op === OP_IME && item.evType === IME_ACTION.QUERY_RECT) {
+      const imeState = proto.readImeStateFromCmd(i32(), u8(), this.cmd);
+      this.emitImeState(imeState);
+      return imeState;
+    }
     const n = this.blit();
     if (item.op === OP_MOUSE) {
       const ck = i32()[(this.cmd + CURSOR) >> 2];
       this.canvas.style.cursor = CURSORS[ck] || 'auto';
+    }
+    if (item.op === OP_MOUSE || item.op === OP_KEY || item.op === OP_IME ||
+        item.op === OP_RESIZE || item.op === OP_LOAD) {
+      this.emitImeState(proto.readImeStateFromCmd(i32(), u8(), this.cmd));
     }
     return n;
   }
@@ -1059,18 +1195,18 @@ export class Gecko {
     }
     if (!this.ctx) return 0;
     if (!resPtr || !len) return 0;
-    if (!this.blitImg) {
-      this.blitImg = this.ctx.createImageData(this.W, this.H);
+    if (!this.blitImg ||
+        (this.blitImg.width > 0 && (this.blitImg.width !== this.physW || this.blitImg.height !== this.physH))) {
+      this.blitImg = this.ctx.createImageData(this.physW, this.physH);
       this.blitDst32 = new Uint32Array(this.blitImg.data.buffer);
     }
     const n = len >>> 2;
-    // The engine pthread may have grown the shared heap after we read resPtr/len;
-    // this thread's HEAPU8 view can lag, so a [resPtr, resPtr+len) view would run
-    // past the buffer -> "Invalid typed array length" RangeError (crashes pump).
-    // Skip this frame; the next blit (after the view catches up) paints it.
-    if ((resPtr & 3) || resPtr + len > u8.buffer.byteLength) return 0;
-    const src32 = new Uint32Array(u8.buffer, resPtr, n);
     const dst = this.blitDst32!;
+    // The engine pthread may have grown the shared heap after we read resPtr/len,
+    // or a stale frame from before a resize/DPR switch may not match the new backing
+    // size. Guard both bounds before constructing the view or writing pixels.
+    if ((resPtr & 3) || resPtr + len > u8.buffer.byteLength || n > dst.length) return 0;
+    const src32 = new Uint32Array(u8.buffer, resPtr, n);
     let nonWhite = 0;
     for (let i = 0; i < n; i++) {
       const p = src32[i];
@@ -1120,21 +1256,20 @@ export class Gecko {
     const octx = this.popupCtx;
     if (!octx) return;
     if (!resPtr || !len) {
-      if (this.popupShown) { octx.clearRect(0, 0, this.W, this.H); this.popupShown = false; }
+      if (this.popupShown) { octx.clearRect(0, 0, this.physW, this.physH); this.popupShown = false; }
       return;
     }
-    if (!this.popupImg || this.popupImg.width !== this.W || this.popupImg.height !== this.H) {
-      this.popupImg = octx.createImageData(this.W, this.H);
+    if (!this.popupImg || this.popupImg.width !== this.physW || this.popupImg.height !== this.physH) {
+      this.popupImg = octx.createImageData(this.physW, this.physH);
       this.popupDst32 = new Uint32Array(this.popupImg.data.buffer);
     }
     const buf = this.mod!.HEAPU8.buffer;
     const n = len >>> 2;
-    // See blit(): guard against the shared heap growing under us (this thread's view
-    // lagging) or a bad/misaligned ptr -- otherwise the view overruns the buffer and
-    // throws "Invalid typed array length", crashing the pump. Skip this frame.
-    if ((resPtr & 3) || resPtr + len > buf.byteLength) return;
-    const src32 = new Uint32Array(buf, resPtr, n);
     const dst = this.popupDst32!;
+    // See blit(): guard against the shared heap growing under us, a bad/misaligned
+    // ptr, or a stale overlay buffer from before a resize/DPR change.
+    if ((resPtr & 3) || resPtr + len > buf.byteLength || n > dst.length) return;
+    const src32 = new Uint32Array(buf, resPtr, n);
     // BGRA -> RGBA, PRESERVING source alpha (unlike blit(), which forces opaque).
     for (let i = 0; i < n; i++) {
       const p = src32[i];
@@ -1227,8 +1362,8 @@ export class Gecko {
     this.syncGpuSize();
   }
 
-  // Set every surface to the real pixel size (no CSS down/upscaling): the wrapper box,
-  // the #screen box, and the popup overlay's backing AND css all equal W*H.
+  // Size CSS boxes to logical (W x H) while sizing the popup overlay's backing
+  // store to physical pixels (physW x physH) for crisp HiDPI popups.
   private syncGpuSize(): void {
     const c = this.canvas;
     const wrap = c.parentElement;
@@ -1240,8 +1375,8 @@ export class Gecko {
     c.style.height = this.H + 'px';
     const el = this.popupCanvas;
     if (el) {
-      el.width = this.W;
-      el.height = this.H;
+      el.width = this.physW;
+      el.height = this.physH;
       el.style.width = this.W + 'px';
       el.style.height = this.H + 'px';
     }
@@ -1257,9 +1392,11 @@ export class Gecko {
 
   private xy(e: MouseEvent | WheelEvent): { x: number; y: number } {
     const r = this.canvas.getBoundingClientRect();
+    const rw = r.width || this.W;
+    const rh = r.height || this.H;
     return {
-      x: Math.round((e.clientX - r.left) * (this.W / r.width)),
-      y: Math.round((e.clientY - r.top) * (this.H / r.height)),
+      x: Math.round((e.clientX - r.left) * (this.W / rw)),
+      y: Math.round((e.clientY - r.top) * (this.H / rh)),
     };
   }
 
@@ -1292,6 +1429,7 @@ export class Gecko {
       modifiers: this.mods(e),
     });
     on('keydown', (e) => {
+      if (e.key === 'Process' || e.keyCode === 229) return;
       // Paste needs the real system clipboard, which is async (navigator.clipboard
       // .readText) while the engine's paste is synchronous. So intercept Ctrl/Cmd+V,
       // read the clipboard, push it into the engine's clipboard, THEN forward the
@@ -1312,7 +1450,14 @@ export class Gecko {
       this.run(keyItem(e, 0));
       e.preventDefault();
     });
-    on('keyup', (e) => { this.run(keyItem(e, 1)); e.preventDefault(); });
+    on('keyup', (e) => {
+      if (e.key === 'Process' || e.keyCode === 229) return;
+      this.run(keyItem(e, 1));
+      e.preventDefault();
+    });
+    on('compositionstart', () => { void this.imeStart(); });
+    on('compositionupdate', (e) => { void this.imeUpdate(e.data ?? ''); });
+    on('compositionend', (e) => { void this.imeCommit(e.data ?? ''); });
     if (!c.hasAttribute('tabindex')) c.setAttribute('tabindex', '0');
   }
 

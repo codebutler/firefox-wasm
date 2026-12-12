@@ -148,63 +148,75 @@ int main() {
       uint8_t* buf = nullptr;
       bool ok = true;
       switch (g_cmd->op) {
-        case 0:  // load URL
-          ok = xul_load(g_cmd->url, g_cmd->width, g_cmd->height);
+        case gecko_embed::OP_LOAD:  // load URL
+          ok = xul_load(g_cmd->url, g_cmd->width, g_cmd->height, g_cmd->dpr);
           break;
-        case 1:  // mouse
+        case gecko_embed::OP_MOUSE:  // mouse
           do_mouse(g_cmd->evType, g_cmd->ex, g_cmd->ey, g_cmd->button,
                    g_cmd->clickCount, g_cmd->buttons, g_cmd->modifiers);
           PumpEvents();
+          refresh_ime_state(true);
           break;
-        case 2:  // keyboard
+        case gecko_embed::OP_KEY:  // keyboard
           do_key(g_cmd->evType, g_cmd->keyValue, g_cmd->keyCode, g_cmd->charCode,
                  g_cmd->modifiers);
           PumpEvents();
+          refresh_ime_state(true);
           break;
-        case 3:  // wheel
+        case gecko_embed::OP_WHEEL:  // wheel
           do_wheel(g_cmd->ex, g_cmd->ey, (double)g_cmd->deltaX,
                    (double)g_cmd->deltaY, g_cmd->modifiers);
           PumpEvents();
           break;
-        case 4:  // paint only
+        case gecko_embed::OP_PAINT:  // paint only
           break;
-        case 5: {  // eval JS in the content global; returns the eval's string result
+        case gecko_embed::OP_EVAL: {  // eval JS in the content global; returns the eval's string result
           char* res = nullptr;
           ok = RunChromeScript(nsDependentCString(g_cmd->url), &res);
           g_evalResult = res;  // ownership -> g_cmd->result below (freed next cmd)
           PumpEvents();
           break;
         }
-        case 6:  // DOM-mirror: data: URLs for the page's <img>s (privileged, CORS-free)
+        case gecko_embed::OP_MIRROR_IMAGES:  // DOM-mirror: data: URLs for the page's <img>s (privileged, CORS-free)
           g_evalResult = mirror_collect_images();
           PumpEvents();
           break;
-        case 7:  // DOM-mirror: data:text/css URLs for every stylesheet (cross-origin too)
+        case gecko_embed::OP_MIRROR_CSS:  // DOM-mirror: data:text/css URLs for every stylesheet (cross-origin too)
           g_evalResult = mirror_collect_css();
           PumpEvents();
           break;
-        case 8:  // DOM-mirror: data: URLs for the page's <canvas> pixels
+        case gecko_embed::OP_MIRROR_CANVASES:  // DOM-mirror: data: URLs for the page's <canvas> pixels
           g_evalResult = mirror_collect_canvases();
           PumpEvents();
           break;
-        case 9:  // set clipboard text (system-clipboard prime before a native paste)
+        case gecko_embed::OP_CLIP_SET:  // set clipboard text (system-clipboard prime before a native paste)
           ok = set_clipboard_text(g_cmd->url);
           break;
-        case 10:  // roll up XUL popups (host dismissed a Yore Surface)
+        case gecko_embed::OP_ROLLUP:  // roll up XUL popups (host dismissed a Yore Surface)
           xul_rollup();
           break;
-        case 11:  // host theme, interpreted only in a privileged module
+        case gecko_embed::OP_THEME:  // host theme, interpreted only in a privileged module
           ok = SetEmbedTheme(g_cmd->url);
           PumpEvents();
           break;
-        case 12:  // privileged save/download command; never content eval
+        case gecko_embed::OP_SAVE:  // privileged save/download command; never content eval
           ok = SaveEmbedURL(g_cmd->url);
           PumpEvents();
           break;
+        case gecko_embed::OP_IME:  // inline IME composition / caret-rect query
+          ok = do_ime(g_cmd->evType,
+                      reinterpret_cast<const uint8_t*>(g_cmd->url),
+                      g_cmd->payloadLen);
+          break;
+        case gecko_embed::OP_RESIZE:  // logical viewport + DPR resize
+          EnsureSize(g_cmd->width, g_cmd->height, g_cmd->dpr);
+          PumpEvents();
+          refresh_ime_state(true);
+          break;
       }
-      // Build the result for this op: string ops (5-8) return a UTF-8 buffer; op 9
-      // and mirror mode paint nothing; everything else paints a frame (GPU present
-      // + popup overlay, or a software BGRA blit). See each branch below.
+      // Build the result for this op: string ops (5-8) return a UTF-8 buffer; op 9-12,
+      // OP_IME query-only, and mirror mode paint nothing; everything else paints a frame
+      // (GPU present + popup overlay, or a software BGRA blit). See each branch below.
       if (g_cmd->op >= 5 && g_cmd->op <= 8) {
         // String results: op5 eval/serialize, op6 image / op7 css / op8 canvas
         // data-URL JSON.
@@ -213,9 +225,13 @@ int main() {
         g_cmd->result = buf;
         g_cmd->resultLen = buf ? (uint32_t)strlen((char*)buf) : 0;
         g_cmd->state = ok ? 3 : -1;
-      } else if (g_cmd->op == 9 || g_cmd->op == 10 || g_cmd->op == 11 || g_cmd->op == 12 || g_mirror) {
-        // op 9 (clipboard set), op 10 (rollup), and DOM-mirror produce no painted
-        // frame.
+      } else if (g_cmd->op == 9 || g_cmd->op == 10 || g_cmd->op == 11 ||
+                 g_cmd->op == 12 ||
+                 (g_cmd->op == gecko_embed::OP_IME &&
+                  g_cmd->evType == gecko_embed::IME_ACTION_QUERY_RECT) ||
+                 g_mirror) {
+        // op 9 (clipboard set), op 10 (rollup), op 11/12, IME query, and DOM-mirror
+        // produce no painted frame.
         g_cmd->result = nullptr;
         g_cmd->resultLen = 0;
         g_cmd->state = ok ? 3 : -1;
@@ -227,9 +243,10 @@ int main() {
           if (ok) {
             // Main scene presents autonomously (refresh driver, see gpu_ensure_active);
             // here we just keep the compositor active/sized and pull the popup overlay.
-            gpu_ensure_active(g_cmd->width, g_cmd->height);
+            gpu_ensure_active(g_cmd->width, g_cmd->height, g_cmd->dpr);
             int32_t overlayLen = 0;
-            buf = paint_popup_overlay(g_cmd->width, g_cmd->height, &overlayLen);
+            buf = paint_popup_overlay(g_cmd->width, g_cmd->height, g_cmd->dpr,
+                                      &overlayLen);
             g_cmd->result = buf;
             g_cmd->resultLen = buf ? overlayLen : 0;
           } else {
@@ -238,9 +255,12 @@ int main() {
           }
           g_cmd->state = ok ? 3 : -1;
         } else {
-          if (ok) buf = xul_paint(g_cmd->width, g_cmd->height);
+          int32_t paintLen = 0;
+          if (ok) {
+            buf = xul_paint(g_cmd->width, g_cmd->height, g_cmd->dpr, &paintLen);
+          }
           g_cmd->result = buf;
-          g_cmd->resultLen = buf ? g_cmd->width * g_cmd->height * 4 : 0;
+          g_cmd->resultLen = buf ? paintLen : 0;
           g_cmd->state = (buf != nullptr) ? 3 : -1;
         }
       }

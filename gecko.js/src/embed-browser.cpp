@@ -14,8 +14,11 @@ static nsCOMPtr<nsIAppWindow> g_appWin;     // chrome build: the real top-level 
 nsCOMPtr<nsIDocShell> g_docShell;            // shared (declared extern in embed-xul.h)
 static bool g_isChrome = false;
 static const char* kBrowserChromeURL = "chrome://browser/content/browser.xhtml";
-// Last size we resized the window to (resize only on a real change).
+// Last physical size & DPR we resized the window to (resize only on a real change).
 static int g_lastW = 0, g_lastH = 0;
+static int g_lastLogicalW = 0, g_lastLogicalH = 0;
+static float g_lastDpr = 1.0f;
+static bool g_dprApplied = false;
 // Diagnostic web progress listener: logs the load's state changes + the abort
 // status code, to see why the data: load aborts before committing the document.
 class RenderLoadListener final : public nsIWebProgressListener,
@@ -85,18 +88,45 @@ NS_IMETHODIMP RenderLoadListener::OnSecurityChange(nsIWebProgress*, nsIRequest*,
 NS_IMETHODIMP RenderLoadListener::OnContentBlockingEvent(nsIWebProgress*,
                                                          nsIRequest*, uint32_t) { return NS_OK; }
 
+// Apply CSS-to-device pixel scale via layout.css.devPixelsPerPx. nsIWidget::
+// GetDefaultScale() consults StaticPrefs::layout_css_devPixelsPerPx() first
+// (before GetDefaultScaleInternal()), driving nsDeviceContext::AppUnitsPerDevPixel(),
+// window.devicePixelRatio, media queries, font rasterization, and WebRender
+// backing resolution without needing a separate platform widget hook.
+static bool ApplyDpr(float rawDpr) {
+  using namespace mozilla;
+  float clamped = gecko_embed::clamp_dpr(rawDpr);
+  if (g_dprApplied && fabsf(clamped - g_lastDpr) <= 0.0001f) {
+    return false;
+  }
+  g_lastDpr = clamped;
+  g_dprApplied = true;
+  Preferences::SetFloat("layout.css.devPixelsPerPx", clamped);
+  if (g_docShell) {
+    if (PresShell* ps = g_docShell->GetPresShell()) {
+      if (nsPresContext* pc = ps->GetPresContext()) {
+        if (pc->DeviceContext()->CheckDPIChange()) {
+          pc->UIResolutionChangedSync();
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // Populate the gfx ScreenManager with a single screen the size of our window.
 // Real Firefox installs a screen helper in the per-toolkit nsAppShell; our no-op
 // appshell (EmbedAppShell) doesn't, leaving the ScreenManager empty -- which makes
 // nsMenuPopupFrame::GetConstraintRect see a 0-size screen and clamp every popup
 // (menus, context menus, the app-menu panel) to 0x0, i.e. invisible. Sizing the
 // screen to the window also keeps popups positioned within the visible canvas.
-static void RefreshScreen(int width, int height) {
+static void RefreshScreen(int physW, int physH, float rawDpr) {
   using namespace mozilla;
   using namespace mozilla::widget;
-  // Host may publish the desktop/viewport size on Module.geckoScreen so
+  float dpr = gecko_embed::clamp_dpr(rawDpr);
+  // Host may publish the desktop/viewport size (CSS px) on Module.geckoScreen so
   // GetConstraintRect can place popups that hang off the content window
-  // (overflow right/bottom). Fall back to the window size.
+  // (overflow right/bottom). Convert CSS px to device px and fall back to window size.
   int sw = MAIN_THREAD_EM_ASM_INT({
     return (typeof Module !== 'undefined' && Module['geckoScreen'])
                ? (Module['geckoScreen'].sw | 0)
@@ -107,21 +137,29 @@ static void RefreshScreen(int width, int height) {
                ? (Module['geckoScreen'].sh | 0)
                : 0;
   });
-  if (sw > width) width = sw;
-  if (sh > height) height = sh;
-  LayoutDeviceIntRect r(0, 0, width, height);
+  int swDev = sw > 0 ? (int)std::lround((double)sw * (double)dpr) : 0;
+  int shDev = sh > 0 ? (int)std::lround((double)sh * (double)dpr) : 0;
+  if (swDev > physW) physW = swDev;
+  if (shDev > physH) physH = shDev;
+  LayoutDeviceIntRect r(0, 0, physW, physH);
   nsTArray<RefPtr<Screen>> screens;
   screens.AppendElement(MakeRefPtr<Screen>(
-      r, r, 24, 24, 0, DesktopToLayoutDeviceScale(), CSSToLayoutDeviceScale(),
-      96.0f, Screen::IsPseudoDisplay::No, Screen::IsHDR::No));
+      r, r, 24, 24, 0, DesktopToLayoutDeviceScale(1.0),
+      CSSToLayoutDeviceScale(dpr), 96.0f * dpr, Screen::IsPseudoDisplay::No,
+      Screen::IsHDR::No));
   ScreenManager::Refresh(std::move(screens));
 }
 
-// Resize the browser window/content to width x height (device px). For the chrome
-// build the AppWindow is the thing to resize (it carries the widget + chrome doc);
+// Resize the browser window/content to logical (width x height) at `dpr`,
+// sizing Gecko's base window and widget in physical device pixels
+// (round(width * dpr) x round(height * dpr)) while preserving CSS logical
+// layout coordinates. For the chrome build the AppWindow is the thing to resize;
 // for the windowless content build it's the docshell's base window.
-void EnsureSize(int width, int height) {
+void EnsureSize(int width, int height, float dpr) {
   using namespace mozilla;
+  gecko_embed::BackingSize bs =
+      gecko_embed::compute_backing_size(width, height, dpr);
+  bool dprChanged = ApplyDpr(bs.dpr);
   if (!g_docShell) return;
   // Re-assert the viewport whenever it has DRIFTED from the requested size, not
   // just when the JS-requested size changes. Content can shrink the presentation's
@@ -129,26 +167,35 @@ void EnsureSize(int width, int height) {
   // resize/new-viewer during its load) while the JS keeps sending 800x600 -- the old
   // "requested size unchanged -> skip" guard then never re-corrected it, so the page
   // painted into only the top-left and the rest of the buffer stayed blank.
-  bool needResize = (width != g_lastW || height != g_lastH);
+  bool needResize = dprChanged ||
+                    (bs.physicalW != g_lastW || bs.physicalH != g_lastH ||
+                     bs.logicalW != g_lastLogicalW ||
+                     bs.logicalH != g_lastLogicalH);
   if (!needResize) {
     if (PresShell* ps = g_docShell->GetPresShell()) {
       if (nsPresContext* pc = ps->GetPresContext()) {
         int32_t app = pc->AppUnitsPerDevPixel();
         nsSize vis = pc->GetVisibleArea().Size();
-        if (app <= 0 || vis.width / app != width || vis.height / app != height) {
+        if (app <= 0 || vis.width / app != bs.physicalW ||
+            vis.height / app != bs.physicalH) {
           needResize = true;
         }
       }
     }
   }
   if (!needResize) return;
-  g_lastW = width;
-  g_lastH = height;
+  g_lastW = bs.physicalW;
+  g_lastH = bs.physicalH;
+  g_lastLogicalW = bs.logicalW;
+  g_lastLogicalH = bs.logicalH;
   nsCOMPtr<nsIBaseWindow> bw;
   if (g_appWin) bw = do_QueryInterface(g_appWin);
   if (!bw) bw = do_QueryInterface(g_docShell);
-  if (bw) bw->SetPositionAndSize(0, 0, width, height, nsIBaseWindow::eRepaint);
-  RefreshScreen(width, height);
+  if (bw) {
+    bw->SetPositionAndSize(0, 0, bs.physicalW, bs.physicalH,
+                           nsIBaseWindow::eRepaint);
+  }
+  RefreshScreen(bs.physicalW, bs.physicalH, bs.dpr);
 }
 
 // Load embedding chrome in a system global, never in a page's realm. This
@@ -216,12 +263,18 @@ bool SaveEmbedURL(const char* json) {
   return JS::Call(cx, JS::UndefinedHandleValue, function, args, &result);
 }
 
-static nsIDocShell* EnsureBrowser(int width, int height) {
+static nsIDocShell* EnsureBrowser(int width, int height, float dpr) {
   using namespace mozilla;
   if (g_docShell) {
-    EnsureSize(width, height);
+    EnsureSize(width, height, dpr);
     return g_docShell;
   }
+  gecko_embed::BackingSize bs =
+      gecko_embed::compute_backing_size(width, height, dpr);
+  // Apply DPR before creating the window/docshell so its initial DeviceContext
+  // adopts the requested CSS-to-device pixel ratio from frame 0.
+  ApplyDpr(bs.dpr);
+
   nsCOMPtr<nsIAppShellService> appShell =
       do_GetService("@mozilla.org/appshell/appShellService;1");
   if (!appShell) {
@@ -246,8 +299,8 @@ static nsIDocShell* EnsureBrowser(int width, int height) {
       return nullptr;
     }
     rv = appShell->CreateTopLevelWindow(
-        nullptr, chromeURI, nsIWebBrowserChrome::CHROME_ALL, width, height,
-        getter_AddRefs(g_appWin));
+        nullptr, chromeURI, nsIWebBrowserChrome::CHROME_ALL, bs.physicalW,
+        bs.physicalH, getter_AddRefs(g_appWin));
     if (NS_FAILED(rv) || !g_appWin) {
       printf("EnsureBrowser: CreateTopLevelWindow failed 0x%08x\n", (unsigned)rv);
       return nullptr;
@@ -255,13 +308,17 @@ static nsIDocShell* EnsureBrowser(int width, int height) {
     g_appWin->GetDocShell(getter_AddRefs(g_docShell));
     nsCOMPtr<nsIBaseWindow> baseWin = do_QueryInterface(g_appWin);
     if (baseWin) {
-      baseWin->SetPositionAndSize(0, 0, width, height, nsIBaseWindow::eRepaint);
+      baseWin->SetPositionAndSize(0, 0, bs.physicalW, bs.physicalH,
+                                  nsIBaseWindow::eRepaint);
       baseWin->SetVisibility(true);
     }
-    g_lastW = width;
-    g_lastH = height;
-    RefreshScreen(width, height);
-    printf("EnsureBrowser: created top-level chrome window %dx%d\n", width, height);
+    g_lastW = bs.physicalW;
+    g_lastH = bs.physicalH;
+    g_lastLogicalW = bs.logicalW;
+    g_lastLogicalH = bs.logicalH;
+    RefreshScreen(bs.physicalW, bs.physicalH, bs.dpr);
+    printf("EnsureBrowser: created top-level chrome window %dx%d @ %.2fx (%dx%d)\n",
+           bs.logicalW, bs.logicalH, (double)bs.dpr, bs.physicalW, bs.physicalH);
     fflush(stdout);
     return g_docShell;
   }
@@ -294,12 +351,15 @@ static nsIDocShell* EnsureBrowser(int width, int height) {
   // non-empty viewport and actually reflows/paints.
   nsCOMPtr<nsIBaseWindow> baseWin = do_QueryInterface(g_docShell);
   if (baseWin) {
-    baseWin->SetPositionAndSize(0, 0, width, height, nsIBaseWindow::eRepaint);
+    baseWin->SetPositionAndSize(0, 0, bs.physicalW, bs.physicalH,
+                                nsIBaseWindow::eRepaint);
     baseWin->SetVisibility(true);
   }
-  g_lastW = width;
-  g_lastH = height;
-  RefreshScreen(width, height);
+  g_lastW = bs.physicalW;
+  g_lastH = bs.physicalH;
+  g_lastLogicalW = bs.logicalW;
+  g_lastLogicalH = bs.logicalH;
+  RefreshScreen(bs.physicalW, bs.physicalH, bs.dpr);
   nsCOMPtr<nsIWebProgress> webProgress = do_QueryInterface(g_docShell);
   if (webProgress) {
     RenderLoadListener* listener = new RenderLoadListener();
@@ -308,7 +368,8 @@ static nsIDocShell* EnsureBrowser(int width, int height) {
                                      nsIWebProgress::NOTIFY_STATE_ALL |
                                          nsIWebProgress::NOTIFY_LOCATION);
   }
-  printf("EnsureBrowser: created windowless browser %dx%d\n", width, height);
+  printf("EnsureBrowser: created windowless browser %dx%d @ %.2fx (%dx%d)\n",
+         bs.logicalW, bs.logicalH, (double)bs.dpr, bs.physicalW, bs.physicalH);
   fflush(stdout);
   return g_docShell;
 }
@@ -486,13 +547,14 @@ static bool xul_chrome_load_content(const char* url, int width, int height) {
   return true;
 }
 
-bool xul_load(const char* url, int width, int height) {
+bool xul_load(const char* url, int width, int height, float dpr) {
   using namespace mozilla;
   using mozilla::dom::Document;
-  printf("xul_load: %dx%d url=%.60s\n", width, height, url);
+  printf("xul_load: %dx%d @ %.2fx url=%.60s\n", width, height,
+         (double)gecko_embed::clamp_dpr(dpr), url);
   fflush(stdout);
 
-  nsIDocShell* ds = EnsureBrowser(width, height);
+  nsIDocShell* ds = EnsureBrowser(width, height, dpr);
   if (!ds) return false;
 
   // Chrome build: a non-chrome URL is a site to open in the current tab (the
@@ -570,6 +632,8 @@ bool xul_load(const char* url, int width, int height) {
       fflush(stdout);
     }
   }
+  attach_ime_listener();
+  refresh_ime_state(true);
 
   // Register the desktop JSWindowActors. BrowserGlue normally does this (via
   // DesktopActorRegistry.init() in its _init), but BrowserGlue doesn't fully run in
