@@ -1,0 +1,218 @@
+diff --git a/js/src/wasm/WasmJitBackend.cpp b/js/src/wasm/WasmJitBackend.cpp
+index 9e927f0..d6ed042 100644
+--- a/js/src/wasm/WasmJitBackend.cpp
++++ b/js/src/wasm/WasmJitBackend.cpp
+@@ -2977,6 +2977,31 @@ static bool EmitGuardedValuePreBarrier(Encoder& e, WJBackend& be, F emitOldValue
+   return e.writeOp(Op::End);
+ }
+ 
++// Guarded incremental-GC pre-write barrier on an OLD Shape* about to be
++// overwritten by an inline property-ADD shape transition. Modern PropMap
++// SharedShapes do not keep the previous shape alive via a parent pointer, so
++// eliding this violates SATB (mirrors Ion's EmitPreBarrier(..., MIRType::Shape)).
++template <typename F>
++static bool EmitGuardedShapePreBarrier(Encoder& e, F emitOldShape) {
++  uintptr_t flagAddr = gWJMarkBarrierAddr;
++  if (!flagAddr) return false;  // address not baked -> caller bails (sound)
++  uintptr_t objAddr = uintptr_t(static_cast<void*>(&gWJHelpObj));
++  if (!e.writeOp(Op::I32Const) || !e.writeVarS32(int32_t(flagAddr)) ||
++      !e.writeOp(Op::I32Load) || !e.writeVarU32(2) || !e.writeVarU32(0) ||
++      !e.writeOp(Op::I32Const) || !e.writeVarS32(1) || !e.writeOp(Op::I32And))
++    return false;
++  if (!e.writeOp(Op::If) || !e.writeFixedU8(0x40)) return false;
++  if (!e.writeOp(Op::I32Const) || !e.writeVarS32(int32_t(objAddr))) return false;
++  if (!emitOldShape()) return false;  // pushes the old Shape* (i32)
++  if (!e.writeOp(Op::I32Store) || !e.writeVarU32(2) || !e.writeVarU32(0))
++    return false;
++  if (!e.writeOp(Op::F64Const) || !e.writeFixedF64(double(WJH_SHAPEPREBARRIER)) ||
++      !e.writeOp(Op::F64Const) || !e.writeFixedF64(0.0) ||
++      !e.writeOp(Op::Call) || !e.writeVarU32(0) || !e.writeOp(Op::Drop))
++    return false;
++  return e.writeOp(Op::End);
++}
++
+ // Inline property-STORE IC for a writable own data property (SetPropertyCache /
+ // named set). Mirrors EmitPropIC: matches obj->shape() against per-site cached
+ // shapes; on a hit stores the value into the slot inline, with a guarded
+@@ -3211,13 +3236,12 @@ static bool EmitPropStoreIC(Encoder& e, WJBackend& be, MInstruction* ins,
+       if (!e.writeOp(Op::Else)) return false;
+     }
+     // ADD-IC way: a property-ADD (the receiver is in the exact pre-add shape) is
+-    // done INLINE -- set obj->shape = cached newShape, store the value at the cached
+-    // fixed slot, post-barrier -- instead of the WJH_SETPROPIC -> SetObjectElement
+-    // C++ hop. The cached shapes live in the traced gWJShapePool (GC-current, so the
+-    // newShape written into the object is valid). The shape pre-write barrier is
+-    // safely elided (an ADD transition's newShape has oldShape as its tree parent,
+-    // SATB holds -- see AddAndStoreSlot). GECKO_WJ_ADDIC gates it; runtime fills the
+-    // cache on the first add at the site (splay's Node ctor inits, earley conses...).
++    // done INLINE -- shape pre-barrier, set obj->shape = cached newShape, store
++    // the value at the cached fixed slot, post-barrier -- instead of the
++    // WJH_SETPROPIC -> SetObjectElement C++ hop. The cached shapes live in the
++    // traced gWJShapePool (GC-current, so the newShape written into the object
++    // is valid). GECKO_WJ_ADDIC gates it; runtime fills the cache on the first
++    // add at the site (splay's Node ctor inits, earley conses...).
+     static int addIC = WJGETENV("GECKO_WJ_NOADDIC") ? 0 : 1;  // DEFAULT-ON
+     if (addIC) {
+       uintptr_t oldA = uintptr_t(static_cast<void*>(&gWJAddOldShape[site]));
+@@ -3247,8 +3271,12 @@ static bool EmitPropStoreIC(Encoder& e, WJBackend& be, MInstruction* ins,
+           !e.writeOp(Op::I32And))
+         return false;
+       if (!e.writeOp(Op::If) || !e.writeFixedU8(0x40)) return false;
+-      // INLINE ADD. obj->shape = *(*newA)
++      // INLINE ADD. Pre-barrier the old shape (propShapeLocal), then obj->shape = *(*newA).
+       uint32_t shapeOff = uint32_t(offsetof(JS::shadow::Object, shape));
++      if (!EmitGuardedShapePreBarrier(e, [&]() {
++            return GetLocal(e, be.propShapeLocal);
++          }))
++        return false;
+       if (!GetLocal(e, be.propObjLocal) || !e.writeOp(Op::I32Const) ||
+           !e.writeVarS32(int32_t(newA)) || !e.writeOp(Op::I32Load) ||
+           !e.writeVarU32(2) || !e.writeVarU32(0) || !e.writeOp(Op::I32Load) ||
+@@ -13593,21 +13621,22 @@ static EffectKind EmitEffect(Encoder& e, WJBackend& be, MInstruction* ins) {
+     case MDefinition::Opcode::AssertCanElidePostWriteBarrier:  // assert-only
+       return EffectKind::Skip;  // prologue / ignored (host stack guards depth)
+     case MDefinition::Opcode::AddAndStoreSlot: {
+-      // Add an own property: transition obj->shape to the new shape (which has the
+-      // added slot) and store the value at slotOffset. Mirrors Ion's
+-      // visitAddAndStoreSlot. The shape pre-write barrier Ion emits is safely
+-      // ELIDED here: this is a property-ADDITION transition, so the new shape has
+-      // the OLD shape as its shape-tree parent -> the old shape stays reachable
+-      // and gets marked via the new shape (the SATB invariant holds without the
+-      // explicit barrier). The value store needs no pre-barrier (new init); any
+-      // post-write barrier is a separate MPostWriteBarrier node (handled).
+-      // (raytrace constructors / color+vector field init bail here otherwise.)
++      // Add an own property: pre-barrier the old shape, transition obj->shape to
++      // the new shape (which has the added slot), and store the value at
++      // slotOffset. Mirrors Ion's visitAddAndStoreSlot. The value store needs no
++      // pre-barrier (new init); any post-write barrier is emitted below.
+       auto* a = ins->toAddAndStoreSlot();
+       if (a->preserveWrapper()) return EffectKind::Fail;  // proxy: rare, bail
+       uintptr_t shapeSlot = WJInternShape(uintptr_t(a->shape()));
+       if (!shapeSlot) return EffectKind::Fail;
+       uint32_t shapeOff = uint32_t(offsetof(JS::shadow::Object, shape));
+       uint32_t slotOffset = a->slotOffset();
++      // Guarded incremental pre-write barrier on the old Shape* (patch 0029).
++      if (!EmitGuardedShapePreBarrier(e, [&]() {
++            return GetOp(e, be, a->object()) && e.writeOp(Op::I32Load) &&
++                   e.writeVarU32(2) && e.writeVarU32(shapeOff);
++          }))
++        return EffectKind::Fail;
+       // obj->shape = relocated new shape
+       if (!GetOp(e, be, a->object()) || !e.writeOp(Op::I32Const) ||
+           !e.writeVarS32(int32_t(shapeSlot)) || !e.writeOp(Op::I32Load) ||
+@@ -13661,8 +13690,14 @@ static EffectKind EmitEffect(Encoder& e, WJBackend& be, MInstruction* ins) {
+         return EffectKind::Fail;
+       if (!EmitHelperCallResult(e, be, ins, WJH_GROWSLOTS, 0)) return EffectKind::Fail;
+       if (!e.writeOp(Op::Drop)) return EffectKind::Fail;
+-      // obj->shape = relocated new shape
++      // Guarded incremental pre-write barrier on the old Shape* (patch 0029).
+       uint32_t shapeOff = uint32_t(offsetof(JS::shadow::Object, shape));
++      if (!EmitGuardedShapePreBarrier(e, [&]() {
++            return GetOp(e, be, a->object()) && e.writeOp(Op::I32Load) &&
++                   e.writeVarU32(2) && e.writeVarU32(shapeOff);
++          }))
++        return EffectKind::Fail;
++      // obj->shape = relocated new shape
+       if (!GetOp(e, be, a->object()) || !e.writeOp(Op::I32Const) ||
+           !e.writeVarS32(int32_t(shapeSlot)) || !e.writeOp(Op::I32Load) ||
+           !e.writeVarU32(2) || !e.writeVarU32(0) || !e.writeOp(Op::I32Store) ||
+@@ -14197,7 +14232,23 @@ static EffectKind EmitEffect(Encoder& e, WJBackend& be, MInstruction* ins) {
+       }
+       if (didAppend && !e.writeOp(Op::End)) return EffectKind::Fail;  // close append-If
+       if (!e.writeOp(Op::Else)) return EffectKind::Fail;
+-      // IN-BOUNDS branch: store inline. addr = elements + index*8; boxed value.
++      // IN-BOUNDS branch: pre-write barrier on the OLD element value before
++      // overwriting (incremental GC SATB, mirroring Ion visitStoreElementHole{V,T}
++      // and StoreElement above; patch 0029). The append branch writes
++      // uninitialized capacity so it needs none, but an in-bounds overwrite may
++      // drop the last unmarked edge to a live tenured GC thing during an
++      // incremental major GC. GECKO_WJ_NOSEHPREBAR reverts for A/B.
++      static int noSehPreBar = WJGETENV("GECKO_WJ_NOSEHPREBAR") ? 1 : 0;
++      if (!noSehPreBar) {
++        if (!EmitGuardedValuePreBarrier(e, be, [&]() {
++              return GetOp(e, be, s->elements()) && GetLocal(e, uint32_t(idx)) &&
++                     e.writeOp(Op::I32Const) && e.writeVarS32(8) &&
++                     e.writeOp(Op::I32Mul) && e.writeOp(Op::I32Add) &&
++                     e.writeOp(Op::I64Load) && e.writeVarU32(3) && e.writeVarU32(0);
++            }))
++          return EffectKind::Fail;
++      }
++      // store inline. addr = elements + index*8; boxed value.
+       if (!GetOp(e, be, s->elements()) || !GetLocal(e, uint32_t(idx)) ||
+           !e.writeOp(Op::I32Const) || !e.writeVarS32(8) ||
+           !e.writeOp(Op::I32Mul) || !e.writeOp(Op::I32Add))
+diff --git a/js/src/wasm/WasmJitBackend.h b/js/src/wasm/WasmJitBackend.h
+index 3eeb30e..e23845f 100644
+--- a/js/src/wasm/WasmJitBackend.h
++++ b/js/src/wasm/WasmJitBackend.h
+@@ -238,6 +238,7 @@ enum WJHelpKind : int {
+   WJH_PROXYSET = 157,                // scratch[0]=proxy,[1]=id(boxed),[2]=rhs, site bit0=strict -> void; js::ProxySetProperty
+   WJH_PROXYGETBYVALUE = 158,         // scratch[0]=proxy,[1]=idVal -> Value; js::ProxyGetPropertyByValue
+   WJH_PROXYSETBYVALUE = 159,         // scratch[0]=proxy,[1]=idVal,[2]=rhs, site bit0=strict -> void; js::ProxySetPropertyByValue
++  WJH_SHAPEPREBARRIER = 160,         // gWJHelpObj = old Shape* -> gc::PreWriteBarrier (incremental mark)
+ };
+ // MNewLexicalEnvironmentObject: the LexicalScope* baked from the template object.
+ extern uint32_t gWJLexScope;
+diff --git a/js/src/wasm/WasmJitRuntime.cpp b/js/src/wasm/WasmJitRuntime.cpp
+index da20227..0ef13a8 100644
+--- a/js/src/wasm/WasmJitRuntime.cpp
++++ b/js/src/wasm/WasmJitRuntime.cpp
+@@ -4671,6 +4671,18 @@ static double wjhelpImpl(double kindF, double siteF) {
+     // chunk/arena metadata without touching object contents (safe on garbage), and
+     // never false-negatives a real cell -> sound.
+     if (obj && js::gc::IsCellPointerValid(obj) && obj->isTenured()) {
++      if (validateHelper) {
++        uintptr_t shapeWord = uintptr_t(*reinterpret_cast<uint32_t*>(
++            reinterpret_cast<char*>(obj) + offsetof(JS::shadow::Object, shape)));
++        if (!js::gc::IsCellPointerValid(reinterpret_cast<js::gc::Cell*>(shapeWord))) {
++          fprintf(stderr,
++                  "[wj-postbar-bad] obj=%p shape=%#lx (swept/corrupt container)\n",
++                  (void*)obj, (unsigned long)shapeWord);
++          fflush(stderr);
++          js::DumpBacktrace(cx);
++          MOZ_CRASH("WJH_POSTBARRIER: container has invalid shape");
++        }
++      }
+       js::jit::PostWriteBarrier(cx->runtime(), obj);
+     } else if (obj && !js::gc::IsCellPointerValid(obj)) {
+       gWJPreBarBadSkips++;  // shared diagnostic: a store handed a barrier a bad container ptr
+@@ -4678,6 +4690,20 @@ static double wjhelpImpl(double kindF, double siteF) {
+     return 0.0;
+   }
+ 
++  if (kind == js::wasm::WJH_SHAPEPREBARRIER) {
++    // Incremental-GC pre-write barrier on an OLD Shape* overwritten by an inline
++    // property-ADD transition (AddAndStoreSlot / AllocateAndStoreSlot / ADD-IC;
++    // patch 0029). Modern PropMap SharedShapes do not keep oldShape alive via a
++    // parent pointer, so SATB requires marking the overwritten shape.
++    js::Shape* shape = reinterpret_cast<js::Shape*>(uintptr_t(gWJHelpObj));
++    if (shape && js::gc::IsCellPointerValid(shape)) {
++      js::gc::PreWriteBarrier(shape);
++    } else if (shape) {
++      gWJPreBarBadSkips++;
++    }
++    return 0.0;
++  }
++
+   if (kind == js::wasm::WJH_PREBARRIER) {
+     // Incremental-GC pre-write barrier on the OLD value being overwritten. Only
+     // reached when the zone's marking-barrier flag is set (fast path skips otherwise).
+@@ -6618,11 +6644,14 @@ static double wjhelpImpl(double kindF, double siteF) {
+         if (t.isFixedSlot() &&
+             uintptr_t(nobj->shape()) !=
+                 *reinterpret_cast<uintptr_t*>(uintptr_t(preShapeSlot))) {
+-          gWJAddOldShape[site] = preShapeSlot;
+-          gWJAddNewShape[site] =
++          uint32_t newShapeSlot =
+               uint32_t(js::wasm::WJInternShape(uintptr_t(nobj->shape())));
+-          gWJAddOff[site] = t.offset();
+-          gWJAddKey[site] = uint32_t(uintptr_t(static_cast<void*>(idv.toString())));
++          if (newShapeSlot) {
++            gWJAddOldShape[site] = preShapeSlot;
++            gWJAddNewShape[site] = newShapeSlot;
++            gWJAddOff[site] = t.offset();
++            gWJAddKey[site] = uint32_t(uintptr_t(static_cast<void*>(idv.toString())));
++          }
+         }
+       }
+     }
