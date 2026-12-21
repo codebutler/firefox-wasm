@@ -1551,6 +1551,81 @@ cause stays open. The check catches a bad environment at function entry;
 a stale environment that only goes bad later in the frame would need a
 different probe.
 
+## 0029-wasmjit-incremental-prebarriers.patch
+
+Adds missing incremental-GC SATB pre-write barriers in the wasm JIT backend
+(`WasmJitBackend.cpp` / `WasmJitRuntime.cpp`), fixes an unguarded shape-pool
+overflow in the ADD-IC fill path, and adds a container-shape validity check to
+`WJH_POSTBARRIER` under `GECKO_WJ_VALIDATEHELPER=1`.
+
+**Failure mode (`codebutler/pc#2889`).** On heavy pages (YouTube's watch page)
+with the wasm JIT enabled, the app pthread occasionally died inside a minor GC
+triggered at the start of an incremental major GC slice with
+`RuntimeError: memory access out of bounds` and no JIT frames on the stack:
+
+```
+GCRunnerFired ("Incremental GC")
+  -> nsJSContext::GarbageCollectNow
+  -> GCRuntime::collect -> GCRuntime::incrementalSlice ("Major GC")
+  -> GCRuntime::evictNursery ("Minor GC")
+  -> Nursery::doCollection -> StoreBuffer::WholeCellBuffer::trace
+  -> js::gc::TenuringTracer::traceObject(JSObject*)
+```
+
+Disassembly of `TenuringTracer::traceObject` trapped on its second load:
+`obj->shape()` succeeded, and `shape->base()` dereferenced out-of-bounds memory
+(`0x4b4b4b4b` = `JS_SWEPT_TENURED_PATTERN` > `memBytes` ~1.05 GiB). A tenured
+`JSObject` was swept during an earlier incremental major GC while still
+reachable from an already-black container, then received a nursery-object write
+that buffered it into `WholeCellBuffer` (`WJH_POSTBARRIER` checks
+`IsCellPointerValid(obj) && obj->isTenured()`, which is true for a swept cell in
+a live tenured arena).
+
+**Root causes.**
+
+1. **`MDefinition::Opcode::StoreElementHole` (`WasmJitBackend.cpp`).** Every
+   other overwriting value store in `WasmJitBackend.cpp` (`StoreFixedSlot`,
+   `StoreDynamicSlot`, `StoreSlotByIteratorIndex`, `StoreElement`,
+   `EmitPropStoreIC`, `EmitMegamorphicSetElem`) calls
+   `EmitGuardedValuePreBarrier` before overwriting the old slot.
+   `StoreElementHole`'s in-bounds branch wrote the new value directly without a
+   pre-write barrier (whereas Ion's `CodeGenerator::visitStoreElementHoleV`
+   emits `emitPreBarrier`). During a multi-slice incremental GC, moving the last
+   unmarked edge to a tenured object out of a dense array via `StoreElementHole`
+   into an already-black object drops SATB and lets the object be swept and
+   poisoned while still live.
+2. **Inline property-ADD shape transitions (`AddAndStoreSlot`,
+   `AllocateAndStoreSlot`, `EmitPropStoreIC` ADD-IC).** These three paths elided
+   the `Shape*` pre-write barrier on the outdated assumption that the new shape
+   keeps the old shape alive via a shape-tree parent pointer. Modern PropMap
+   `SharedShape`s have no parent chain (Ion emits `EmitPreBarrier(...,
+   MIRType::Shape)` in `visitAddAndStoreSlot`, and patch 0003's
+   `EmitMegamorphicSetElem` already gates inline ADD on `*gWJMarkBarrierAddr ==
+   0`).
+3. **`WJH_SETPROPIC` ADD-IC fill (`WasmJitRuntime.cpp`).** Previously recorded
+   `gWJAddOldShape[site] = preShapeSlot` even when `WJInternShape(nobj->shape())`
+   returned `0` (shape pool full), which would leave `gWJAddNewShape[site] == 0`
+   and dereference address `0` on the next ADD-IC hit.
+
+**Fix.**
+
+- Add `WJH_SHAPEPREBARRIER = 160` (`WasmJitBackend.h` / `WasmJitRuntime.cpp`)
+  calling `js::gc::PreWriteBarrier(shape)` and `EmitGuardedShapePreBarrier`
+  (`WasmJitBackend.cpp`, fast-path guarded on `*gWJMarkBarrierAddr & 1`), and
+  emit it before overwriting `obj->shape` in `EmitPropStoreIC` ADD-IC,
+  `AddAndStoreSlot`, and `AllocateAndStoreSlot`.
+- Emit `EmitGuardedValuePreBarrier` in `StoreElementHole`'s in-bounds branch
+  before overwriting `elements[index]` (`GECKO_WJ_NOSEHPREBAR=1` reverts for
+  A/B).
+- Guard `WJH_SETPROPIC`'s ADD-IC fill on `newShapeSlot != 0`.
+- Under `GECKO_WJ_VALIDATEHELPER=1`, validate `obj->shape()` via
+  `IsCellPointerValid` inside `WJH_POSTBARRIER` and dump a JS backtrace +
+  `MOZ_CRASH` if a swept/corrupt tenured container is ever buffered again.
+
+**Test.** `bench/microbenches/store-elem-hole-prebarrier.js` exercises
+`StoreElementHole` in-bounds overwrites and inline property-ADD transitions
+across GC cycles (suitable for `GECKO_GCZEAL=4,1` and `GECKO_GCZEAL=10,100`).
+
 ## Surf integration refresh
 
 The community windowless-window-provider patch (0006) and the embedding
